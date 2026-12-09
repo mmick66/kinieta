@@ -27,19 +27,19 @@ extension EngineTests {
     @Test func longTimelinesBuildAndRunInLinearTime() {
         let frames = ManualFrameDriver.install()
         defer { frames.uninstall() }
-        #expect(scalesLinearly(small: 2_500, large: 10_000) { count in buildAndRunTimeline(of: count, frames) })
+        expectLinearScaling(from: 2_500, to: 10_000) { count in buildAndRunTimeline(of: count, frames) }
     }
 
     @Test func manyTimelinesFinishingTogetherRunInLinearTime() {
         let frames = ManualFrameDriver.install()
         defer { frames.uninstall() }
-        #expect(scalesLinearly(small: 2_500, large: 10_000) { count in runTimelines(count, frames) })
+        expectLinearScaling(from: 2_500, to: 10_000) { count in runTimelines(count, frames) }
     }
 
     @Test func groupingAndCancellingManyTimelinesRunInLinearTime() {
         let frames = ManualFrameDriver.install()
         defer { frames.uninstall() }
-        #expect(scalesLinearly(small: 2_500, large: 10_000) { count in groupAndCancel(count, frames) })
+        expectLinearScaling(from: 2_500, to: 10_000) { count in groupAndCancel(count, frames) }
     }
 
     private func tableAddress(_ points: [Bezier.Point]) -> UnsafeRawPointer? {
@@ -78,16 +78,39 @@ extension EngineTests {
         #expect(others.allSatisfy { $0.state == .finished })
     }
 
-    /// Whether `work` at the `large` size (four times `small`) takes less than
-    /// eight times as long. Each size is timed three times and the best kept.
-    private func scalesLinearly(small: Int, large: Int, _ work: (Int) -> Void) -> Bool {
-        func best(_ count: Int) -> Duration {
-            (0..<3).map { _ in ContinuousClock().measure { work(count) } }.min()!
+    /// Expects `work` at the `large` size, four times `small`, to cost less than
+    /// eight times as much.
+    ///
+    /// The cost is the CPU time of the calling thread, not time on the wall
+    /// clock: a stretch in which the thread is not scheduled, which a busy CI
+    /// runner has many of, then counts for nothing. The two sizes are timed in
+    /// turn and the best of each is kept, for three rounds and then for up to
+    /// seven more while the ratio is over the limit. Noise only ever adds time,
+    /// so more rounds bring both closer to the real cost, and a quadratic one
+    /// stays over the limit however many there are.
+    private func expectLinearScaling(
+        from small: Int, to large: Int, sourceLocation: SourceLocation = #_sourceLocation, _ work: (Int) -> Void
+    ) {
+        func cpuTime(_ count: Int) -> UInt64 {
+            let start = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+            work(count)
+            return clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - start
         }
-        let smallTime = best(small)
-        let largeTime = best(large)
-        print("\(small): \(smallTime), \(large): \(largeTime), ratio \(largeTime / smallTime)")
-        return largeTime < smallTime * 8
+        var smallTime = UInt64.max
+        var largeTime = UInt64.max
+        var rounds = 0
+        repeat {
+            smallTime = min(smallTime, cpuTime(small))
+            largeTime = min(largeTime, cpuTime(large))
+            rounds += 1
+        } while rounds < 3 || (rounds < 10 && largeTime >= smallTime * 8)
+        // In the failure too: CI shows that, and not what a test prints.
+        let measured: Comment = """
+            \(small): \(Duration.nanoseconds(smallTime)), \(large): \(Duration.nanoseconds(largeTime)), \
+            ratio \(Double(largeTime) / Double(smallTime)) after \(rounds) rounds
+            """
+        print(measured)
+        #expect(largeTime < smallTime * 8, measured, sourceLocation: sourceLocation)
     }
 }
 #endif
